@@ -85,6 +85,16 @@ laminar_compile_cs("lam_solver_cpm.hlsl"    "CS_CpmMedianOnly"           "cs_cpm
 # Variant A+B Fusion: Laminar-CPM-LK
 laminar_compile_cs("lam_refine_lk.hlsl"     "CS_RefineInverseLK"         "cs_refine_inverse_lk.h"       "g_cs_refine_inverse_lk")
 
+# Variant C: GPU-Optimized Kalman-DIS++ + Winner-Takes-All
+laminar_compile_cs("lam_solver_kalman_opt.hlsl" "CS_KOpt_PrepLumaGrad"        "cs_kopt_prep_luma_grad.h"  "g_cs_kopt_prep_luma_grad")
+laminar_compile_cs("lam_solver_kalman_opt.hlsl" "CS_KOpt_Downsample2x"        "cs_kopt_downsample2x.h"    "g_cs_kopt_downsample2x")
+laminar_compile_cs("lam_solver_kalman_opt.hlsl" "CS_KOpt_PatchSeed"           "cs_kopt_patch_seed.h"      "g_cs_kopt_patch_seed")
+laminar_compile_cs("lam_solver_kalman_opt.hlsl" "CS_KOpt_PatchRedBlackProp"   "cs_kopt_patch_rb_prop.h"   "g_cs_kopt_patch_rb_prop")
+laminar_compile_cs("lam_solver_kalman_opt.hlsl" "CS_KOpt_PatchKalmanUpdate12" "cs_kopt_patch_kalman12.h"  "g_cs_kopt_patch_kalman12")
+laminar_compile_cs("lam_solver_kalman_opt.hlsl" "CS_KOpt_DensifyFlow"         "cs_kopt_densify_flow.h"    "g_cs_kopt_densify_flow")
+laminar_compile_cs("lam_solver_kalman_opt.hlsl" "CS_KOpt_GlobalAffineIRLS"    "cs_kopt_global_affine.h"   "g_cs_kopt_global_affine")
+laminar_compile_cs("lam_solver_kalman_opt.hlsl" "CS_KOpt_WinnerTakesAll"      "cs_kopt_wta.h"             "g_cs_kopt_wta")
+
 # Shared Stage 6: Full-Res Self-Guided Convex Upsample, Static UI Persistence & Meta
 laminar_compile_cs("lam_upsample_pack.hlsl" "CS_UpsamplePack"            "cs_upsample_pack.h"           "g_cs_upsample_pack")
 laminar_compile_cs("lam_upsample_pack.hlsl" "CS_GlobalMetaReduce"        "cs_global_meta_reduce.h"      "g_cs_global_meta_reduce")
@@ -147,6 +157,21 @@ target_link_libraries(laminar_tests PRIVATE laminar d3d11 dxgi windowscodecs ole
 target_compile_definitions(laminar_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 if(MSVC)
     target_compile_options(laminar_tests PRIVATE /W4 /permissive- /Zc:__cplusplus)
+endif()
+
+# Synthetic & Real-Video Accuracy + Performance Evaluation Harness
+add_executable(laminar_eval
+    src/eval/eval_main.cpp
+    src/cli/io_utils.h
+    src/cli/io_utils.cpp
+)
+target_include_directories(laminar_eval PRIVATE
+    "${CMAKE_SOURCE_DIR}/src"
+)
+target_link_libraries(laminar_eval PRIVATE laminar d3d11 dxgi windowscodecs ole32 mfplat mfreadwrite mfuuid)
+target_compile_definitions(laminar_eval PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+if(MSVC)
+    target_compile_options(laminar_eval PRIVATE /W4 /permissive- /Zc:__cplusplus)
 endif()
 
 # Shared C-ABI SDK library (laminar.dll + import lib laminar.lib, static /MT CRT, 19 embedded cs_5_0 shaders)

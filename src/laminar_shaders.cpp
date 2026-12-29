@@ -22,6 +22,15 @@
 
 #include "cs_refine_inverse_lk.h"
 
+#include "cs_kopt_prep_luma_grad.h"
+#include "cs_kopt_downsample2x.h"
+#include "cs_kopt_patch_seed.h"
+#include "cs_kopt_patch_rb_prop.h"
+#include "cs_kopt_patch_kalman12.h"
+#include "cs_kopt_densify_flow.h"
+#include "cs_kopt_global_affine.h"
+#include "cs_kopt_wta.h"
+
 #include "cs_upsample_pack.h"
 #include "cs_global_meta_reduce.h"
 #include "cs_upsample_forward.h"
@@ -70,6 +79,15 @@ bool ShaderSet::Create(ID3D11Device* device, std::string& outError) {
     if (!CreateCS(device, g_cs_cpm_median_only, cpmMedianOnly, "CS_CpmMedianOnly", outError)) return false;
 
     if (!CreateCS(device, g_cs_refine_inverse_lk, refineInverseLk, "CS_RefineInverseLK", outError)) return false;
+
+    if (!CreateCS(device, g_cs_kopt_prep_luma_grad, koptPrepLumaGrad, "CS_KOpt_PrepLumaGrad", outError)) return false;
+    if (!CreateCS(device, g_cs_kopt_downsample2x, koptDownsample2x, "CS_KOpt_Downsample2x", outError)) return false;
+    if (!CreateCS(device, g_cs_kopt_patch_seed, koptPatchSeed, "CS_KOpt_PatchSeed", outError)) return false;
+    if (!CreateCS(device, g_cs_kopt_patch_rb_prop, koptPatchRedBlackProp, "CS_KOpt_PatchRedBlackProp", outError)) return false;
+    if (!CreateCS(device, g_cs_kopt_patch_kalman12, koptPatchKalmanUpdate12, "CS_KOpt_PatchKalmanUpdate12", outError)) return false;
+    if (!CreateCS(device, g_cs_kopt_densify_flow, koptDensifyFlow, "CS_KOpt_DensifyFlow", outError)) return false;
+    if (!CreateCS(device, g_cs_kopt_global_affine, koptGlobalAffineIRLS, "CS_KOpt_GlobalAffineIRLS", outError)) return false;
+    if (!CreateCS(device, g_cs_kopt_wta, koptWinnerTakesAll, "CS_KOpt_WinnerTakesAll", outError)) return false;
 
     if (!CreateCS(device, g_cs_upsample_pack, upsamplePack, "CS_UpsamplePack", outError)) return false;
     if (!CreateCS(device, g_cs_global_meta_reduce, globalMetaReduce, "CS_GlobalMetaReduce", outError)) return false;

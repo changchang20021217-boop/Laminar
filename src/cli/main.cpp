@@ -41,19 +41,20 @@ void PrintUsage() {
         << "Project Laminar v" << laminar::kVersionString
         << " CLI (Pure D3D11 Compute Shader Optical Flow)\n\n"
         << "Mode 1 - Sequence Evaluation:\n"
-        << "  laminar_cli.exe --backend <dis_pp|cpm|cpm_lk> --preset <fast|balanced|quality>\n"
+        << "  laminar_cli.exe --backend <dis_pp|cpm|cpm_lk|kalman_dis> --preset <fast|balanced|quality>\n"
         << "                  --input <dir_of_pngs> --output <out_dir> [--dump-forward]\n\n"
         << "Mode 2 - Pure GPU Perf Benchmark:\n"
-        << "  laminar_cli.exe --bench --backend <dis_pp|cpm|cpm_lk> --preset <fast|balanced|quality>\n"
+        << "  laminar_cli.exe --bench --backend <dis_pp|cpm|cpm_lk|kalman_dis> --preset <fast|balanced|quality>\n"
         << "                  --width <W> --height <H> --warmup <N> --iters <M> --output <timing.json>\n\n"
         << "Misc:\n"
         << "  laminar_cli.exe --version\n";
 }
 
 bool ParseBackend(const std::string& s, laminar::Backend& out) {
-    if (s == "dis_pp") { out = laminar::Backend::DisPP; return true; }
-    if (s == "cpm")    { out = laminar::Backend::Cpm;   return true; }
-    if (s == "cpm_lk") { out = laminar::Backend::CpmLk; return true; }
+    if (s == "dis_pp")     { out = laminar::Backend::DisPP;     return true; }
+    if (s == "cpm")        { out = laminar::Backend::Cpm;       return true; }
+    if (s == "cpm_lk")     { out = laminar::Backend::CpmLk;     return true; }
+    if (s == "kalman_dis") { out = laminar::Backend::KalmanDis; return true; }
     return false;
 }
 
@@ -105,7 +106,7 @@ bool ParseArgs(int argc, char** argv, CliOptions& opt) {
         } else if (a == "--backend") {
             const char* v = needVal("--backend");
             if (!v || !ParseBackend(v, opt.backend)) {
-                std::cerr << "Invalid --backend (expected dis_pp|cpm|cpm_lk)\n";
+                std::cerr << "Invalid --backend (expected dis_pp|cpm|cpm_lk|kalman_dis)\n";
                 return false;
             }
         } else if (a == "--preset") {

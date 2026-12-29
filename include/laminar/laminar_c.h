@@ -75,9 +75,10 @@ typedef enum laminar_result {
 
 /* Solver backend variant. */
 typedef enum laminar_backend {
-    LAMINAR_BACKEND_DIS_PP = 0, /* Coarse Census + Hierarchical Inverse-Compositional Gauss-Newton (DIS++) */
-    LAMINAR_BACKEND_CPM    = 1, /* Split-Window Ternary Census PatchMatch/JFA + 2D Parabolic Sub-pixel */
-    LAMINAR_BACKEND_CPM_LK = 2  /* CPM backbone + Inverse-Compositional LK + Noise-Floor Lock */
+    LAMINAR_BACKEND_DIS_PP     = 0, /* Coarse Census + Hierarchical Inverse-Compositional Gauss-Newton (DIS++) */
+    LAMINAR_BACKEND_CPM        = 1, /* Split-Window Ternary Census PatchMatch/JFA + 2D Parabolic Sub-pixel */
+    LAMINAR_BACKEND_CPM_LK     = 2, /* CPM backbone + Inverse-Compositional LK + Noise-Floor Lock */
+    LAMINAR_BACKEND_KALMAN_DIS = 3  /* GPU-Optimized Fused Kalman-DIS++ + Winner-Takes-All */
 } laminar_backend;
 
 /* Quality / latency preset. */

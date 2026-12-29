@@ -34,6 +34,16 @@ struct ShaderSet {
     // Variant A+B Fusion: Laminar-CPM-LK
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> refineInverseLk;
 
+    // Variant C: GPU-Optimized Kalman-DIS++ + Winner-Takes-All
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> koptPrepLumaGrad;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> koptDownsample2x;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> koptPatchSeed;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> koptPatchRedBlackProp;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> koptPatchKalmanUpdate12;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> koptDensifyFlow;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> koptGlobalAffineIRLS;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> koptWinnerTakesAll;
+
     // Stage 6: Full-Res Self-Guided Convex Upsample, UI Persistence & Global Meta
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> upsamplePack;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> globalMetaReduce;

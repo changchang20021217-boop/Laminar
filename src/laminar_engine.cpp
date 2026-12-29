@@ -19,7 +19,7 @@ constexpr uint32_t kMaxLevels        = 6;
 constexpr uint32_t kMaxColorSlots    = 3; // Up to 3 (curr, prev, prev2) per level as needed
 constexpr uint32_t kCensusRingSize   = 2; // curr, prev (t-1)
 constexpr uint32_t kQueryRingSize    = 6;
-constexpr uint32_t kMaxTimedPasses   = 64;
+constexpr uint32_t kMaxTimedPasses   = 96;
 constexpr uint32_t kScdAccumElements = 1024;
 
 inline uint32_t DivUp(uint32_t a, uint32_t b) {
@@ -30,7 +30,9 @@ inline uint32_t BytesPerPixel(DXGI_FORMAT fmt) {
     switch (fmt) {
         case DXGI_FORMAT_R8_UNORM:           return 1;
         case DXGI_FORMAT_R8G8_UNORM:         return 2;
+        case DXGI_FORMAT_R16_FLOAT:          return 2;
         case DXGI_FORMAT_R8G8B8A8_UNORM:     return 4;
+        case DXGI_FORMAT_R10G10B10A2_UNORM:  return 4;
         case DXGI_FORMAT_R32_UINT:           return 4;
         case DXGI_FORMAT_R16G16_FLOAT:       return 4;
         case DXGI_FORMAT_R16G16B16A16_FLOAT: return 8;
@@ -172,6 +174,45 @@ struct alignas(16) CBUpsample {
     uint32_t synthFwdFromBwd;
 };
 
+struct alignas(16) CBKalmanDis {
+    uint32_t fullSize[2];
+    uint32_t levelSize[2];
+    uint32_t prevLevelSize[2];
+    uint32_t gridSize[2];
+
+    uint32_t level;
+    uint32_t patchSize;
+    uint32_t patchStride;
+    uint32_t firstFrame;
+
+    uint32_t parity;
+    int32_t  wtaRadius;
+    float    invLevelScale;
+    float    obsR;
+
+    float    qProcess;
+    float    qPriorMin;
+    float    qPriorMax;
+    float    maxStep;
+
+    float    globalHuber;
+    float    globalRObs;
+    float    globalQLin;
+    float    globalQTrans;
+
+    uint32_t transfer;
+    float    sdrWhiteNits;
+    uint32_t flags;
+    uint32_t pad0;
+};
+
+struct KalmanAffineStateCpu {
+    float thetaU[4];
+    float thetaV[4];
+    float cov0[4];
+    float cov1[4];
+};
+
 struct QuerySlot {
     ComPtr<ID3D11Query>                                  disjoint;
     std::array<ComPtr<ID3D11Query>, kMaxTimedPasses + 1> stamps;
@@ -223,6 +264,26 @@ struct Engine::Impl {
     Tex2D outFlowBackward;
     Tex2D outFlowForwardFull;
 
+    // GPU-Optimized Kalman-DIS++ + WTA resources (allocated only when backend == Backend::KalmanDis).
+    uint32_t                                                  kdisNumLevels = 0;
+    uint32_t                                                  kdisPatchSize = 12;
+    uint32_t                                                  kdisPatchStride = 6;
+    std::array<uint32_t, kMaxLevels>                          kdisLevelW{};
+    std::array<uint32_t, kMaxLevels>                          kdisLevelH{};
+    std::array<uint32_t, kMaxLevels>                          kdisGridW{};
+    std::array<uint32_t, kMaxLevels>                          kdisGridH{};
+    std::array<std::array<Tex2D, kMaxLevels>, 2>              koptLumaGrad;
+    std::array<ComPtr<ID3D11Buffer>, kMaxLevels>              koptPatchBuf;
+    std::array<ComPtr<ID3D11ShaderResourceView>, kMaxLevels>  koptPatchSrv;
+    std::array<ComPtr<ID3D11UnorderedAccessView>, kMaxLevels> koptPatchUav;
+    std::array<Tex2D, kMaxLevels>                             kdisDenseFlow;  // L1..L5 RGBA16F
+    Tex2D                                                     kdisDenseFlow0; // L0 RG16F (8.3 MB)
+    Tex2D                                                     kdisDenseInfo0; // L0 R16F  (4.1 MB)
+    std::array<Tex2D, 2>                                      koptUiPersist;  // Ping-pong L0 R8_UNORM static HUD mask (4.1 MB)
+    ComPtr<ID3D11Buffer>                                      kdisAffineBuf;
+    ComPtr<ID3D11ShaderResourceView>                          kdisAffineSrv;
+    ComPtr<ID3D11UnorderedAccessView>                         kdisAffineUav;
+
     // Metadata & SCD buffers (frameMetaBuf has 3 elements: [0]=curr, [1]=prev, [2]=dupInfo).
     ComPtr<ID3D11Buffer>              scdAccumBuf;
     ComPtr<ID3D11ShaderResourceView>  scdAccumSrv;
@@ -263,10 +324,10 @@ struct Engine::Impl {
     }
 
     void UnbindComputeResources() {
-        ID3D11UnorderedAccessView* nullUavs[4] = {};
-        ID3D11ShaderResourceView*  nullSrvs[8] = {};
-        ctx->CSSetUnorderedAccessViews(0, 4, nullUavs, nullptr);
-        ctx->CSSetShaderResources(0, 8, nullSrvs);
+        ID3D11UnorderedAccessView* nullUavs[8] = {};
+        ID3D11ShaderResourceView*  nullSrvs[12] = {};
+        ctx->CSSetUnorderedAccessViews(0, 8, nullUavs, nullptr);
+        ctx->CSSetShaderResources(0, 12, nullSrvs);
     }
 
     template <typename T>
@@ -375,18 +436,18 @@ struct Engine::Impl {
         ctx->CSSetShader(cs, nullptr, 0);
 
         if (srvs.size() > 0) {
-            std::array<ID3D11ShaderResourceView*, 8> s{};
+            std::array<ID3D11ShaderResourceView*, 12> s{};
             uint32_t i = 0;
             for (auto* v : srvs) {
-                if (i < 8) s[i++] = v;
+                if (i < 12) s[i++] = v;
             }
             ctx->CSSetShaderResources(0, i, s.data());
         }
         if (uavs.size() > 0) {
-            std::array<ID3D11UnorderedAccessView*, 4> u{};
+            std::array<ID3D11UnorderedAccessView*, 8> u{};
             uint32_t i = 0;
             for (auto* v : uavs) {
-                if (i < 4) u[i++] = v;
+                if (i < 8) u[i++] = v;
             }
             ctx->CSSetUnorderedAccessViews(0, i, u.data(), nullptr);
         }
@@ -1261,6 +1322,237 @@ struct Engine::Impl {
         }
         return outFinestLevel;
     }
+
+    // ------------------------------------------------------------------------
+    // Variant C: GPU-Optimized Kalman-DIS++ + Winner-Takes-All
+    // ------------------------------------------------------------------------
+    CBKalmanDis MakeKalmanBaseCB(const FrameInput& input) const {
+        CBKalmanDis cb{};
+        cb.fullSize[0]   = cfg.width;
+        cb.fullSize[1]   = cfg.height;
+        cb.patchSize     = kdisPatchSize;
+        cb.patchStride   = kdisPatchStride;
+        cb.firstFrame    = hasTemporalFlow ? 0u : 1u;
+        cb.wtaRadius     = 6;
+        cb.obsR          = 0.0025f; // Upper clamp for adaptive noise variance
+        cb.qProcess      = 0.25f;
+        cb.qPriorMin     = 0.02f;
+        cb.qPriorMax     = 12.0f;
+        cb.maxStep       = 3.0f;
+        cb.globalHuber   = 1.5f;
+        cb.globalRObs    = 0.05f;
+        cb.globalQLin    = 1e-4f;
+        cb.globalQTrans  = 1e-2f;
+        cb.transfer      = static_cast<uint32_t>(input.transfer);
+        cb.sdrWhiteNits  = input.sdrWhiteNits;
+        cb.flags         = 1u;
+        return cb;
+    }
+
+    void RunKalmanDisOptPyramid(const FrameInput& input, uint32_t curSlot) {
+        // Level 0: 18x18 LDS PrepLumaGrad directly from input RGB -> FP16 Rec.601 Luma + Grad
+        {
+            CBKalmanDis cb = MakeKalmanBaseCB(input);
+            cb.levelSize[0] = kdisLevelW[0];
+            cb.levelSize[1] = kdisLevelH[0];
+            cb.level        = 0u;
+            UpdateCB(cb);
+
+            DispatchCS(shaders.koptPrepLumaGrad.Get(),
+                       DivUp(kdisLevelW[0], 16u), DivUp(kdisLevelH[0], 16u),
+                       {input.colorSrv},
+                       {koptLumaGrad[curSlot][0].uav.Get()},
+                       "KOpt_PrepLumaGrad_L0");
+        }
+
+        // Levels 1 .. kdisNumLevels-1: Packed 2x2 Box Downsample
+        for (uint32_t L = 1u; L < kdisNumLevels; ++L) {
+            CBKalmanDis cb = MakeKalmanBaseCB(input);
+            cb.levelSize[0]     = kdisLevelW[L];
+            cb.levelSize[1]     = kdisLevelH[L];
+            cb.prevLevelSize[0] = kdisLevelW[L - 1u];
+            cb.prevLevelSize[1] = kdisLevelH[L - 1u];
+            cb.level            = L;
+            UpdateCB(cb);
+
+            const char* label = (L == 1u) ? "KOpt_Downsample_L1"
+                              : (L == 2u) ? "KOpt_Downsample_L2"
+                              : "KOpt_Downsample_Coarse";
+            DispatchCS(shaders.koptDownsample2x.Get(),
+                       DivUp(kdisLevelW[L], 16u), DivUp(kdisLevelH[L], 16u),
+                       {nullptr, nullptr, koptLumaGrad[curSlot][L - 1u].srv.Get()},
+                       {koptLumaGrad[curSlot][L].uav.Get()},
+                       label);
+        }
+    }
+
+    void RunKalmanDisOptSolver(const FrameInput& input, uint32_t curSlot, uint32_t prevSlot,
+                               uint32_t curC0, uint32_t prevC0) {
+        const uint32_t topL      = kdisNumLevels - 1u;
+        const uint32_t minSolveL = (cfg.preset == Preset::Fast) ? 1u : 0u;
+
+        for (int L = static_cast<int>(topL); L >= static_cast<int>(minSolveL); --L) {
+            const uint32_t uL = static_cast<uint32_t>(L);
+            const uint32_t gw = kdisGridW[uL];
+            const uint32_t gh = kdisGridH[uL];
+            const uint32_t lw = kdisLevelW[uL];
+            const uint32_t lh = kdisLevelH[uL];
+
+            CBKalmanDis cb = MakeKalmanBaseCB(input);
+            cb.levelSize[0]  = lw;
+            cb.levelSize[1]  = lh;
+            cb.gridSize[0]   = gw;
+            cb.gridSize[1]   = gh;
+            cb.level         = uL;
+            cb.invLevelScale = 1.0f / float(1u << uL);
+            cb.flags         = 1u; // WTA enabled on all KalmanDis presets
+            if (uL < topL) {
+                cb.prevLevelSize[0] = kdisLevelW[uL + 1u];
+                cb.prevLevelSize[1] = kdisLevelH[uL + 1u];
+                cb.flags |= 2u;
+            } else {
+                cb.prevLevelSize[0] = 0u;
+                cb.prevLevelSize[1] = 0u;
+            }
+
+            // Pass 3: Cooperative 4-Threads-Per-Patch 15x15 LDS Seed (4x4 patches per 8x8 TG!)
+            // Reuses kdisDenseFlow0 (RG16F) + kdisDenseInfo0 (R16F) directly!
+            UpdateCB(cb);
+            const char* seedLabel = (uL == 0u) ? "KOpt_Seed_L0" : ((uL == 1u) ? "KOpt_Seed_L1" : "KOpt_Seed_Coarse");
+            DispatchCS(shaders.koptPatchSeed.Get(),
+                       DivUp(gw, 4u), DivUp(gh, 4u),
+                       {nullptr, nullptr,
+                        koptLumaGrad[curSlot][uL].srv.Get(), koptLumaGrad[prevSlot][uL].srv.Get(),
+                        (uL < topL) ? kdisDenseFlow[uL + 1u].srv.Get() : nullptr,
+                        kdisDenseFlow0.srv.Get(),
+                        nullptr, nullptr,
+                        kdisAffineSrv.Get(), frameMetaSrv.Get(),
+                        kdisDenseInfo0.srv.Get()},
+                       {nullptr, koptPatchUav[uL].Get()},
+                       seedLabel);
+
+            // Pass 4: Compressed Half-Width In-Place Red-Black Propagation (100% active lanes!)
+            const uint32_t rbRounds = (cfg.preset == Preset::Quality) ? 2u
+                                    : ((uL == minSolveL) ? 1u : 2u);
+            const uint32_t halfGw = DivUp(gw, 2u);
+            const char* rbLabel = (uL == 0u) ? "KOpt_RedBlack_L0" : ((uL == 1u) ? "KOpt_RedBlack_L1" : "KOpt_RedBlack_Coarse");
+            for (uint32_t r = 0u; r < rbRounds; ++r) {
+                for (uint32_t parity = 0u; parity < 2u; ++parity) {
+                    cb.parity = parity;
+                    UpdateCB(cb);
+                    DispatchCS(shaders.koptPatchRedBlackProp.Get(),
+                               DivUp(halfGw, 8u), DivUp(gh, 8u),
+                               {nullptr, nullptr,
+                                koptLumaGrad[curSlot][uL].srv.Get(), koptLumaGrad[prevSlot][uL].srv.Get(),
+                                nullptr, nullptr, nullptr, nullptr,
+                                kdisAffineSrv.Get(), frameMetaSrv.Get()},
+                               {nullptr, koptPatchUav[uL].Get()},
+                               rbLabel);
+                }
+            }
+
+            // Pass 5: Cooperative 4-Threads-Per-Patch LDS Kalman Update (4x4 patches per 8x8 TG!)
+            UpdateCB(cb);
+            const char* kfLabel = (uL == 0u) ? "KOpt_Kalman_L0" : ((uL == 1u) ? "KOpt_Kalman_L1" : "KOpt_Kalman_Coarse");
+            DispatchCS(shaders.koptPatchKalmanUpdate12.Get(),
+                       DivUp(gw, 4u), DivUp(gh, 4u),
+                       {nullptr, nullptr,
+                        koptLumaGrad[curSlot][uL].srv.Get(), koptLumaGrad[prevSlot][uL].srv.Get(),
+                        nullptr, nullptr, nullptr, nullptr,
+                        kdisAffineSrv.Get(), frameMetaSrv.Get()},
+                       {nullptr, koptPatchUav[uL].Get()},
+                       kfLabel);
+
+            // Pass 6: Self-Guided Convex Gather Densification (L0) / Cubic Gather (L1..L5)
+            if (cfg.preset == Preset::Fast && uL == 1u) {
+                // Fast preset: L1 patches -> L0 split (RG16F + R16F) direct convex densify!
+                cb.levelSize[0] = kdisLevelW[0];
+                cb.levelSize[1] = kdisLevelH[0];
+                cb.flags |= (4u | 8u); // fastL1ToL0Densify | splitL0
+                UpdateCB(cb);
+                DispatchCS(shaders.koptDensifyFlow.Get(),
+                           DivUp(kdisLevelW[0], 16u), DivUp(kdisLevelH[0], 16u),
+                           {featColor[curC0][0].srv.Get(), featColor[prevC0][0].srv.Get(),
+                            koptLumaGrad[curSlot][1].srv.Get(), koptLumaGrad[prevSlot][1].srv.Get(),
+                            nullptr, nullptr,
+                            koptPatchSrv[1].Get(), nullptr,
+                            kdisAffineSrv.Get(), frameMetaSrv.Get()},
+                           {nullptr, nullptr, nullptr,
+                            kdisDenseFlow0.uav.Get(), nullptr, nullptr, kdisDenseInfo0.uav.Get()},
+                           "KOpt_Densify_L1toL0");
+            } else if (uL == 0u) {
+                cb.flags |= 8u; // splitL0
+                UpdateCB(cb);
+                DispatchCS(shaders.koptDensifyFlow.Get(),
+                           DivUp(lw, 16u), DivUp(lh, 16u),
+                           {featColor[curC0][0].srv.Get(), featColor[prevC0][0].srv.Get(),
+                            koptLumaGrad[curSlot][1].srv.Get(), koptLumaGrad[prevSlot][1].srv.Get(),
+                            nullptr, nullptr,
+                            koptPatchSrv[0].Get(), nullptr,
+                            kdisAffineSrv.Get(), frameMetaSrv.Get()},
+                           {nullptr, nullptr, nullptr,
+                            kdisDenseFlow0.uav.Get(), nullptr, nullptr, kdisDenseInfo0.uav.Get()},
+                           "KOpt_Densify_L0");
+            } else {
+                const char* densLabel = (uL == 1u) ? "KOpt_Densify_L1" : "KOpt_Densify_Coarse";
+                DispatchCS(shaders.koptDensifyFlow.Get(),
+                           DivUp(lw, 16u), DivUp(lh, 16u),
+                           {nullptr, nullptr,
+                            koptLumaGrad[curSlot][uL].srv.Get(), koptLumaGrad[prevSlot][uL].srv.Get(),
+                            nullptr, nullptr,
+                            koptPatchSrv[uL].Get(), nullptr, nullptr,
+                            frameMetaSrv.Get()},
+                           {nullptr, nullptr, kdisDenseFlow[uL].uav.Get()},
+                           densLabel);
+            }
+        }
+
+        // Pass 7: GPU 6-DoF Global Affine Huber-IRLS Update (~0.02 ms!)
+        {
+            CBKalmanDis cb = MakeKalmanBaseCB(input);
+            cb.levelSize[0] = kdisLevelW[0];
+            cb.levelSize[1] = kdisLevelH[0];
+            cb.level        = 0u;
+            UpdateCB(cb);
+
+            DispatchCS(shaders.koptGlobalAffineIRLS.Get(),
+                       1u, 1u,
+                       {nullptr, nullptr,
+                        koptLumaGrad[curSlot][0].srv.Get(), koptLumaGrad[prevSlot][0].srv.Get(),
+                        nullptr, nullptr, nullptr,
+                        kdisDenseFlow0.srv.Get(), nullptr, nullptr,
+                        kdisDenseInfo0.srv.Get(),
+                        koptUiPersist[prevSlot].srv.Get()},
+                       {nullptr, nullptr, nullptr, nullptr,
+                        kdisAffineUav.Get(), frameMetaUav.Get()},
+                       "KOpt_GlobalAffineIRLS");
+        }
+
+        // Pass 8: Pure Dynamic WTA Boundary Resolution + Decoupled Static HUD / epsLock Post-Stage
+        {
+            CBKalmanDis cb = MakeKalmanBaseCB(input);
+            cb.levelSize[0] = kdisLevelW[0];
+            cb.levelSize[1] = kdisLevelH[0];
+            cb.level        = 0u;
+            cb.flags        = 1u;
+            UpdateCB(cb);
+
+            DispatchCS(shaders.koptWinnerTakesAll.Get(),
+                       DivUp(kdisLevelW[0], 16u), DivUp(kdisLevelH[0], 16u),
+                       {featColor[curC0][0].srv.Get(), featColor[prevC0][0].srv.Get(),
+                        koptLumaGrad[curSlot][1].srv.Get(), koptLumaGrad[prevSlot][1].srv.Get(),
+                        nullptr, nullptr, nullptr,
+                        kdisDenseFlow0.srv.Get(),
+                        kdisAffineSrv.Get(), frameMetaSrv.Get(),
+                        nullptr,
+                        koptUiPersist[prevSlot].srv.Get()},
+                       {nullptr, nullptr, nullptr,
+                        outFlowBackward.uav.Get(),
+                        nullptr, nullptr, nullptr,
+                        koptUiPersist[curSlot].uav.Get()},
+                       "KOpt_WTA_Boundary_L0");
+        }
+    }
 };
 
 Engine::Engine() : impl_(std::make_unique<Impl>()) {}
@@ -1309,6 +1601,7 @@ bool Engine::Initialize(ID3D11Device* device, ID3D11DeviceContext* context, cons
     impl_->scdLevel = std::min(impl_->numLevels - 1u, (config.width >= 2560u) ? 4u : 3u);
 
     const bool isQuality = (config.preset == Preset::Quality);
+    const bool isKalman  = (config.backend == Backend::KalmanDis);
 
     // Determine exact minimal color ring depth per level:
     // - L0: always 2 slots (curr, prev); prev2 luma archived in ping-pong R8G8 histL0[2]!
@@ -1316,15 +1609,20 @@ bool Engine::Initialize(ID3D11Device* device, ID3D11DeviceContext* context, cons
     // - L2..L_top: 3 slots only where prev2 is actually read (DisPP L2..L_top, CpmLk L2 when !Quality); 2 otherwise.
     impl_->colorSlotCount.fill(0u);
     impl_->colorSlotCount[0] = 2u;
-    impl_->colorSlotCount[1] = isQuality ? 3u : 1u;
+    impl_->colorSlotCount[1] = (!isKalman && isQuality) ? 3u : 1u;
     for (uint32_t L = 2; L < impl_->numLevels; ++L) {
-        bool needsPrev2 = (config.backend == Backend::DisPP)
-                       || (config.backend == Backend::CpmLk && L == 2u && !isQuality);
-        impl_->colorSlotCount[L] = needsPrev2 ? 3u : 2u;
+        if (isKalman) {
+            impl_->colorSlotCount[L] = (L == impl_->scdLevel) ? 2u : 1u;
+        } else {
+            bool needsPrev2 = (config.backend == Backend::DisPP)
+                           || (config.backend == Backend::CpmLk && L == 2u && !isQuality);
+            impl_->colorSlotCount[L] = needsPrev2 ? 3u : 2u;
+        }
     }
 
-    // Allocate feature color pyramid ring textures.
-    for (uint32_t L = 0; L < impl_->numLevels; ++L) {
+    // Allocate feature color pyramid ring textures (only up to scdLevel for Kalman backends).
+    const uint32_t featMaxL = isKalman ? (impl_->scdLevel + 1u) : impl_->numLevels;
+    for (uint32_t L = 0; L < featMaxL; ++L) {
         for (uint32_t s = 0; s < impl_->colorSlotCount[L]; ++s) {
             if (!impl_->featColor[s][L].Create(device, impl_->levelW[L], impl_->levelH[L],
                                                DXGI_FORMAT_R8G8B8A8_UNORM, 0, impl_->vramBytes, impl_->lastError)) {
@@ -1334,53 +1632,142 @@ bool Engine::Initialize(ID3D11Device* device, ID3D11DeviceContext* context, cons
     }
 
     // Allocate feature census pyramid: skip unused L1 census in Fast/Balanced, CpmLk Quality, and DisPP Quality!
-    impl_->hasCensusL1 = isQuality && (config.backend == Backend::Cpm);
-    const uint32_t minCensusLevel = impl_->hasCensusL1 ? 1u : 2u;
-    for (uint32_t s = 0; s < kCensusRingSize; ++s) {
-        for (uint32_t L = minCensusLevel; L < impl_->numLevels; ++L) {
-            if (!impl_->featCensus[s][L].Create(device, impl_->levelW[L], impl_->levelH[L],
-                                                DXGI_FORMAT_R32_UINT, 0, impl_->vramBytes, impl_->lastError)) {
+    impl_->hasCensusL1 = (!isKalman) && isQuality && (config.backend == Backend::Cpm);
+    if (isKalman) {
+        for (uint32_t s = 0; s < kCensusRingSize; ++s) {
+            if (!impl_->featCensus[s][impl_->scdLevel].Create(device, impl_->levelW[impl_->scdLevel], impl_->levelH[impl_->scdLevel],
+                                                              DXGI_FORMAT_R32_UINT, 0, impl_->vramBytes, impl_->lastError)) {
+                return false;
+            }
+        }
+    } else {
+        const uint32_t minCensusLevel = impl_->hasCensusL1 ? 1u : 2u;
+        for (uint32_t s = 0; s < kCensusRingSize; ++s) {
+            for (uint32_t L = minCensusLevel; L < impl_->numLevels; ++L) {
+                if (!impl_->featCensus[s][L].Create(device, impl_->levelW[L], impl_->levelH[L],
+                                                    DXGI_FORMAT_R32_UINT, 0, impl_->vramBytes, impl_->lastError)) {
+                    return false;
+                }
+            }
+        }
+    }
+
+    // Ping-pong compact R8G8_UNORM L0 history (.r = uiPersist, .g = prev2Y) — skip for KalmanDis (-8.3 MB)!
+    if (!isKalman) {
+        for (uint32_t i = 0; i < 2u; ++i) {
+            if (!impl_->histL0[i].Create(device, impl_->levelW[0], impl_->levelH[0],
+                                         DXGI_FORMAT_R8G8_UNORM, 0, impl_->vramBytes, impl_->lastError)) {
                 return false;
             }
         }
     }
 
-    // Ping-pong compact R8G8_UNORM L0 history (.r = uiPersist, .g = prev2Y), written directly by
-    // Stage6_UpsamplePack (eliminating outAuxPacket and Stage1_SnapshotHistL0!).
-    for (uint32_t i = 0; i < 2u; ++i) {
-        if (!impl_->histL0[i].Create(device, impl_->levelW[0], impl_->levelH[0],
-                                     DXGI_FORMAT_R8G8_UNORM, 0, impl_->vramBytes, impl_->lastError)) {
+    if (isKalman) {
+        // GPU-Optimized Kalman-DIS++ + WTA pyramid & patch resources (up to 6 levels for 1080p+: 1920 -> 60).
+        // Compact R10G10B10A2_UNORM LumaGrad (4 B/px, -22.2 MB) + Split L0 DenseFlow (RG16F + R16F, -4.1 MB).
+        impl_->kdisPatchSize   = 12u;
+        impl_->kdisPatchStride = 6u;
+
+        uint32_t kw = config.width;
+        uint32_t kh = config.height;
+        impl_->kdisNumLevels = 0u;
+        for (uint32_t L = 0u; L < kMaxLevels; ++L) {
+            impl_->kdisLevelW[L] = kw;
+            impl_->kdisLevelH[L] = kh;
+            impl_->kdisGridW[L]  = DivUp(kw, impl_->kdisPatchStride);
+            impl_->kdisGridH[L]  = DivUp(kh, impl_->kdisPatchStride);
+            impl_->kdisNumLevels++;
+            uint32_t nkw = std::max(1u, (kw + 1u) / 2u);
+            uint32_t nkh = std::max(1u, (kh + 1u) / 2u);
+            if (L >= 2u && (nkw < 16u || nkh < 16u)) {
+                break;
+            }
+            kw = nkw;
+            kh = nkh;
+        }
+
+        for (uint32_t s = 0u; s < 2u; ++s) {
+            for (uint32_t L = 0u; L < impl_->kdisNumLevels; ++L) {
+                if (!impl_->koptLumaGrad[s][L].Create(device, impl_->kdisLevelW[L], impl_->kdisLevelH[L],
+                                                      DXGI_FORMAT_R10G10B10A2_UNORM, 0, impl_->vramBytes, impl_->lastError)) return false;
+            }
+        }
+        const uint32_t minBufL = (config.preset == Preset::Fast) ? 1u : 0u;
+        for (uint32_t L = minBufL; L < impl_->kdisNumLevels; ++L) {
+            const uint32_t count = impl_->kdisGridW[L] * impl_->kdisGridH[L];
+            D3D11_BUFFER_DESC pbd{};
+            pbd.ByteWidth           = count * sizeof(float) * 4u;
+            pbd.Usage               = D3D11_USAGE_DEFAULT;
+            pbd.BindFlags           = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+            pbd.MiscFlags           = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+            pbd.StructureByteStride = sizeof(float) * 4u;
+            if (FAILED(device->CreateBuffer(&pbd, nullptr, impl_->koptPatchBuf[L].ReleaseAndGetAddressOf())) ||
+                FAILED(device->CreateShaderResourceView(impl_->koptPatchBuf[L].Get(), nullptr, impl_->koptPatchSrv[L].ReleaseAndGetAddressOf())) ||
+                FAILED(device->CreateUnorderedAccessView(impl_->koptPatchBuf[L].Get(), nullptr, impl_->koptPatchUav[L].ReleaseAndGetAddressOf()))) {
+                impl_->lastError = "CreateBuffer/Views koptPatchBuf failed";
+                return false;
+            }
+            impl_->vramBytes += pbd.ByteWidth;
+        }
+        if (!impl_->kdisDenseFlow0.Create(device, impl_->kdisLevelW[0], impl_->kdisLevelH[0],
+                                          DXGI_FORMAT_R16G16_FLOAT, 0, impl_->vramBytes, impl_->lastError)) return false;
+        if (!impl_->kdisDenseInfo0.Create(device, impl_->kdisLevelW[0], impl_->kdisLevelH[0],
+                                          DXGI_FORMAT_R16_FLOAT, 0, impl_->vramBytes, impl_->lastError)) return false;
+        for (uint32_t s = 0u; s < 2u; ++s) {
+            if (!impl_->koptUiPersist[s].Create(device, impl_->kdisLevelW[0], impl_->kdisLevelH[0],
+                                                DXGI_FORMAT_R8_UNORM, 0, impl_->vramBytes, impl_->lastError)) return false;
+        }
+        for (uint32_t L = 1u; L < impl_->kdisNumLevels; ++L) {
+            if (config.preset == Preset::Fast && L == 1u) continue;
+            if (!impl_->kdisDenseFlow[L].Create(device, impl_->kdisLevelW[L], impl_->kdisLevelH[L],
+                                                DXGI_FORMAT_R16G16B16A16_FLOAT, 0, impl_->vramBytes, impl_->lastError)) return false;
+        }
+
+        // Keep minimal L2 flowFwdL2 for GetOutputView() contract compatibility
+        if (!impl_->flowFwdL2.Create(device, impl_->levelW[2], impl_->levelH[2], DXGI_FORMAT_R16G16_FLOAT, 0, impl_->vramBytes, impl_->lastError)) return false;
+
+        // GPU 6-DoF Affine state structured buffer (1 element = 64 bytes)
+        D3D11_BUFFER_DESC abd{};
+        abd.ByteWidth           = sizeof(KalmanAffineStateCpu);
+        abd.Usage               = D3D11_USAGE_DEFAULT;
+        abd.BindFlags           = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+        abd.MiscFlags           = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+        abd.StructureByteStride = sizeof(KalmanAffineStateCpu);
+        if (FAILED(device->CreateBuffer(&abd, nullptr, impl_->kdisAffineBuf.ReleaseAndGetAddressOf())) ||
+            FAILED(device->CreateShaderResourceView(impl_->kdisAffineBuf.Get(), nullptr, impl_->kdisAffineSrv.ReleaseAndGetAddressOf())) ||
+            FAILED(device->CreateUnorderedAccessView(impl_->kdisAffineBuf.Get(), nullptr, impl_->kdisAffineUav.ReleaseAndGetAddressOf()))) {
+            impl_->lastError = "CreateBuffer/Views kdisAffineBuf failed";
             return false;
         }
-    }
+    } else {
+        // Allocate solver buffers on L2..L_top (and L1 only for Quality preset).
+        // Cost buffers allocated ONLY for CPM levels (never DisPP, and never CpmLk L1!).
+        const uint32_t minSolverLevel = isQuality ? 1u : 2u;
+        for (uint32_t L = minSolverLevel; L < impl_->numLevels; ++L) {
+            if (!impl_->flowPing[L].Create(device, impl_->levelW[L], impl_->levelH[L], DXGI_FORMAT_R16G16_FLOAT, 0, impl_->vramBytes, impl_->lastError)) return false;
+            if (!impl_->flowPong[L].Create(device, impl_->levelW[L], impl_->levelH[L], DXGI_FORMAT_R16G16_FLOAT, 0, impl_->vramBytes, impl_->lastError)) return false;
 
-    // Allocate solver buffers on L2..L_top (and L1 only for Quality preset).
-    // Cost buffers allocated ONLY for CPM levels (never DisPP, and never CpmLk L1!).
-    const uint32_t minSolverLevel = isQuality ? 1u : 2u;
-    for (uint32_t L = minSolverLevel; L < impl_->numLevels; ++L) {
-        if (!impl_->flowPing[L].Create(device, impl_->levelW[L], impl_->levelH[L], DXGI_FORMAT_R16G16_FLOAT, 0, impl_->vramBytes, impl_->lastError)) return false;
-        if (!impl_->flowPong[L].Create(device, impl_->levelW[L], impl_->levelH[L], DXGI_FORMAT_R16G16_FLOAT, 0, impl_->vramBytes, impl_->lastError)) return false;
-
-        const bool needsCostAtL = (config.backend == Backend::Cpm)
-                               || (config.backend == Backend::CpmLk && L >= 2u);
-        if (needsCostAtL) {
-            if (!impl_->costPing[L].Create(device, impl_->levelW[L], impl_->levelH[L], DXGI_FORMAT_R16G16_FLOAT, 0, impl_->vramBytes, impl_->lastError)) return false;
-            if (!impl_->costPong[L].Create(device, impl_->levelW[L], impl_->levelH[L], DXGI_FORMAT_R16G16_FLOAT, 0, impl_->vramBytes, impl_->lastError)) return false;
+            const bool needsCostAtL = (config.backend == Backend::Cpm)
+                                   || (config.backend == Backend::CpmLk && L >= 2u);
+            if (needsCostAtL) {
+                if (!impl_->costPing[L].Create(device, impl_->levelW[L], impl_->levelH[L], DXGI_FORMAT_R16G16_FLOAT, 0, impl_->vramBytes, impl_->lastError)) return false;
+                if (!impl_->costPong[L].Create(device, impl_->levelW[L], impl_->levelH[L], DXGI_FORMAT_R16G16_FLOAT, 0, impl_->vramBytes, impl_->lastError)) return false;
+            }
+            if (!impl_->temporalFlow[L].Create(device, impl_->levelW[L], impl_->levelH[L], DXGI_FORMAT_R16G16_FLOAT, 0, impl_->vramBytes, impl_->lastError)) return false;
         }
-        if (!impl_->temporalFlow[L].Create(device, impl_->levelW[L], impl_->levelH[L], DXGI_FORMAT_R16G16_FLOAT, 0, impl_->vramBytes, impl_->lastError)) return false;
-    }
 
-    // L2 forward flow, aux, and compact R8_UNORM flat propagation weights (flowBwdL2 & costBwdL2 eliminated!).
-    if (!impl_->flowFwdL2.Create(device, impl_->levelW[2], impl_->levelH[2], DXGI_FORMAT_R16G16_FLOAT, 0, impl_->vramBytes, impl_->lastError)) return false;
-    if (!impl_->auxL2.Create(device, impl_->levelW[2], impl_->levelH[2], DXGI_FORMAT_R8G8B8A8_UNORM, 0, impl_->vramBytes, impl_->lastError)) return false;
-    for (uint32_t i = 0; i < 2; ++i) {
-        if (!impl_->propWeightL2[i].Create(device, impl_->levelW[2], impl_->levelH[2], DXGI_FORMAT_R8_UNORM, 0, impl_->vramBytes, impl_->lastError)) return false;
-    }
-
-    if (isQuality) {
-        if (!impl_->auxL1.Create(device, impl_->levelW[1], impl_->levelH[1], DXGI_FORMAT_R8G8B8A8_UNORM, 0, impl_->vramBytes, impl_->lastError)) return false;
+        // L2 forward flow, aux, and compact R8_UNORM flat propagation weights (flowBwdL2 & costBwdL2 eliminated!).
+        if (!impl_->flowFwdL2.Create(device, impl_->levelW[2], impl_->levelH[2], DXGI_FORMAT_R16G16_FLOAT, 0, impl_->vramBytes, impl_->lastError)) return false;
+        if (!impl_->auxL2.Create(device, impl_->levelW[2], impl_->levelH[2], DXGI_FORMAT_R8G8B8A8_UNORM, 0, impl_->vramBytes, impl_->lastError)) return false;
         for (uint32_t i = 0; i < 2; ++i) {
-            if (!impl_->propWeightL1[i].Create(device, impl_->levelW[1], impl_->levelH[1], DXGI_FORMAT_R8_UNORM, 0, impl_->vramBytes, impl_->lastError)) return false;
+            if (!impl_->propWeightL2[i].Create(device, impl_->levelW[2], impl_->levelH[2], DXGI_FORMAT_R8_UNORM, 0, impl_->vramBytes, impl_->lastError)) return false;
+        }
+
+        if (isQuality) {
+            if (!impl_->auxL1.Create(device, impl_->levelW[1], impl_->levelH[1], DXGI_FORMAT_R8G8B8A8_UNORM, 0, impl_->vramBytes, impl_->lastError)) return false;
+            for (uint32_t i = 0; i < 2; ++i) {
+                if (!impl_->propWeightL1[i].Create(device, impl_->levelW[1], impl_->levelH[1], DXGI_FORMAT_R8_UNORM, 0, impl_->vramBytes, impl_->lastError)) return false;
+            }
         }
     }
 
@@ -1525,6 +1912,22 @@ void Engine::Shutdown() {
     impl_->outFlowBackward.Reset();
     impl_->outFlowForwardFull.Reset();
 
+    for (uint32_t L = 0u; L < kMaxLevels; ++L) {
+        impl_->kdisDenseFlow[L].Reset();
+        impl_->koptLumaGrad[0][L].Reset();
+        impl_->koptLumaGrad[1][L].Reset();
+        impl_->koptPatchUav[L].Reset();
+        impl_->koptPatchSrv[L].Reset();
+        impl_->koptPatchBuf[L].Reset();
+    }
+    impl_->kdisDenseFlow0.Reset();
+    impl_->kdisDenseInfo0.Reset();
+    impl_->koptUiPersist[0].Reset();
+    impl_->koptUiPersist[1].Reset();
+    impl_->kdisAffineUav.Reset();
+    impl_->kdisAffineSrv.Reset();
+    impl_->kdisAffineBuf.Reset();
+
     impl_->scdAccumUav.Reset();
     impl_->scdAccumSrv.Reset();
     impl_->scdAccumBuf.Reset();
@@ -1561,11 +1964,11 @@ void Engine::ResetHistory() {
 
     if (impl_->initialized && impl_->ctx) {
         const float zeroF[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        impl_->ctx->ClearUnorderedAccessViewFloat(impl_->histL0[0].uav.Get(), zeroF);
-        impl_->ctx->ClearUnorderedAccessViewFloat(impl_->histL0[1].uav.Get(), zeroF);
-        impl_->ctx->ClearUnorderedAccessViewFloat(impl_->flowFwdL2.uav.Get(), zeroF);
-        impl_->ctx->ClearUnorderedAccessViewFloat(impl_->flowPong[2].uav.Get(), zeroF);
-        impl_->ctx->ClearUnorderedAccessViewFloat(impl_->auxL2.uav.Get(), zeroF);
+        if (impl_->histL0[0].uav) impl_->ctx->ClearUnorderedAccessViewFloat(impl_->histL0[0].uav.Get(), zeroF);
+        if (impl_->histL0[1].uav) impl_->ctx->ClearUnorderedAccessViewFloat(impl_->histL0[1].uav.Get(), zeroF);
+        if (impl_->flowFwdL2.uav) impl_->ctx->ClearUnorderedAccessViewFloat(impl_->flowFwdL2.uav.Get(), zeroF);
+        if (impl_->flowPong[2].uav) impl_->ctx->ClearUnorderedAccessViewFloat(impl_->flowPong[2].uav.Get(), zeroF);
+        if (impl_->auxL2.uav) impl_->ctx->ClearUnorderedAccessViewFloat(impl_->auxL2.uav.Get(), zeroF);
         if (impl_->auxL1.uav) {
             impl_->ctx->ClearUnorderedAccessViewFloat(impl_->auxL1.uav.Get(), zeroF);
         }
@@ -1573,6 +1976,26 @@ void Engine::ResetHistory() {
             if (impl_->temporalFlow[L].uav) {
                 impl_->ctx->ClearUnorderedAccessViewFloat(impl_->temporalFlow[L].uav.Get(), zeroF);
             }
+        }
+        if (impl_->kdisDenseFlow0.uav) {
+            impl_->ctx->ClearUnorderedAccessViewFloat(impl_->kdisDenseFlow0.uav.Get(), zeroF);
+        }
+        if (impl_->kdisDenseInfo0.uav) {
+            impl_->ctx->ClearUnorderedAccessViewFloat(impl_->kdisDenseInfo0.uav.Get(), zeroF);
+        }
+        if (impl_->koptUiPersist[0].uav) {
+            impl_->ctx->ClearUnorderedAccessViewFloat(impl_->koptUiPersist[0].uav.Get(), zeroF);
+        }
+        if (impl_->koptUiPersist[1].uav) {
+            impl_->ctx->ClearUnorderedAccessViewFloat(impl_->koptUiPersist[1].uav.Get(), zeroF);
+        }
+        if (impl_->kdisAffineBuf) {
+            KalmanAffineStateCpu initAff{};
+            initAff.cov0[0] = 100.0f;
+            initAff.cov0[3] = 100.0f;
+            initAff.cov1[1] = 1000.0f;
+            initAff.cov1[2] = 0.0f;
+            impl_->ctx->UpdateSubresource(impl_->kdisAffineBuf.Get(), 0, nullptr, &initAff, 0, 0);
         }
         // Initialize [0] and [1] with sceneCutFlag=1 and [2] (dupInfo) with 0.
         FrameMeta initMeta[3]{};
@@ -1635,8 +2058,10 @@ bool Engine::Execute(const FrameInput& input) {
                           "Stage1_PrepL0");
     }
 
-    for (uint32_t L = 1; L < impl_->numLevels; ++L) {
-        const bool     writeCen = (L >= 2u) || impl_->hasCensusL1;
+    const bool isKalman = (impl_->cfg.backend == Backend::KalmanDis);
+    const uint32_t featMaxL = isKalman ? (impl_->scdLevel + 1u) : impl_->numLevels;
+    for (uint32_t L = 1; L < featMaxL; ++L) {
+        const bool     writeCen = isKalman ? (L == impl_->scdLevel) : ((L >= 2u) || impl_->hasCensusL1);
         const uint32_t srcSlot  = impl_->CurColorSlot(L - 1u);
         const uint32_t dstSlot  = impl_->CurColorSlot(L);
 
@@ -1681,7 +2106,7 @@ bool Engine::Execute(const FrameInput& input) {
         cb.srcDims[1] = impl_->levelH[0];
         cb.frameIndex = static_cast<uint32_t>(impl_->frameIndex);
         cb.forceReset = (input.forceReset || !impl_->hasPrev) ? 1u : 0u;
-        cb.hasPrev2   = impl_->hasPrev2 ? 1u : 0u;
+        cb.hasPrev2   = (!isKalman && impl_->hasPrev2) ? 1u : 0u;
         impl_->UpdateCB(cb);
 
         if (impl_->hasPrev) {
@@ -1690,7 +2115,7 @@ bool Engine::Execute(const FrameInput& input) {
                               {impl_->featColor[curCS][sl].srv.Get(), impl_->featCensus[curCen][sl].srv.Get(),
                                impl_->featColor[prevCS][sl].srv.Get(), impl_->featCensus[prevCen][sl].srv.Get(),
                                impl_->featColor[curC0][0].srv.Get(), impl_->featColor[prevC0][0].srv.Get(),
-                               impl_->histL0[prevHist].srv.Get(), impl_->frameMetaSrv.Get()},
+                               isKalman ? nullptr : impl_->histL0[prevHist].srv.Get(), impl_->frameMetaSrv.Get()},
                               {impl_->scdAccumUav.Get()},
                               "Stage1_ScdAccum");
         }
@@ -1705,89 +2130,131 @@ bool Engine::Execute(const FrameInput& input) {
     // ------------------------------------------------------------------------
     // Stages 2-5: Active Pluggable Solver (skip on frame 0 reset)
     // ------------------------------------------------------------------------
-    ID3D11ShaderResourceView* finestFlowSrv = impl_->flowPong[2].srv.Get();
-    ID3D11ShaderResourceView* finestAuxSrv  = impl_->auxL2.srv.Get();
-    uint32_t finestLevel = 2u;
+    if (isKalman) {
+        const uint32_t curKSlot  = static_cast<uint32_t>(impl_->frameIndex % 2u);
+        const uint32_t prevKSlot = static_cast<uint32_t>((impl_->frameIndex + 1u) % 2u);
 
-    if (impl_->hasPrev) {
-        switch (impl_->cfg.backend) {
-            case Backend::DisPP:
-                impl_->RunDisSolver(curCen, prevCen, finestFlowSrv, finestAuxSrv, finestLevel);
-                break;
-            case Backend::Cpm:
-                impl_->RunCpmBackbone(false, curCen, prevCen, finestFlowSrv, finestAuxSrv, finestLevel);
-                break;
-            case Backend::CpmLk:
-                impl_->RunCpmBackbone(true, curCen, prevCen, finestFlowSrv, finestAuxSrv, finestLevel);
-                break;
-        }
-    }
-
-    // ------------------------------------------------------------------------
-    // Stage 6: Global Meta Reduce + Full-Res Self-Guided Convex Upsample & Pack
-    // ------------------------------------------------------------------------
-    {
-        const uint32_t coarseColSlot = impl_->CurColorSlot(finestLevel);
-        CBUpsample cb{};
-        cb.fullDims[0]          = impl_->levelW[0];
-        cb.fullDims[1]          = impl_->levelH[0];
-        cb.invFullDims[0]       = 1.0f / float(impl_->levelW[0]);
-        cb.invFullDims[1]       = 1.0f / float(impl_->levelH[0]);
-        cb.coarseDims[0]        = impl_->levelW[finestLevel];
-        cb.coarseDims[1]        = impl_->levelH[finestLevel];
-        cb.coarseToFullScale[0] = float(impl_->levelW[0]) / float(impl_->levelW[finestLevel]);
-        cb.coarseToFullScale[1] = float(impl_->levelH[0]) / float(impl_->levelH[finestLevel]);
-        cb.auxDims[0]           = impl_->levelW[finestLevel];
-        cb.auxDims[1]           = impl_->levelH[finestLevel];
-        cb.invAuxDims[0]        = 1.0f / float(impl_->levelW[finestLevel]);
-        cb.invAuxDims[1]        = 1.0f / float(impl_->levelH[finestLevel]);
-        cb.hasPrev2             = impl_->hasPrev2 ? 1u : 0u;
-        cb.hasUiHistory         = impl_->hasPrev ? 1u : 0u;
-        cb.zeroBias             = 0.0007f;
-        impl_->UpdateCB(cb);
+        impl_->RunKalmanDisOptPyramid(input, curKSlot);
 
         if (impl_->hasPrev) {
-            impl_->DispatchCS(impl_->shaders.globalMetaReduce.Get(),
-                              1u, 1u,
-                              {finestFlowSrv, finestAuxSrv},
-                              {impl_->frameMetaUav.Get()},
-                              "Stage6_GlobalMeta");
+            impl_->RunKalmanDisOptSolver(input, curKSlot, prevKSlot, curC0, prevC0);
+
+            if (impl_->cfg.outputFullResForward) {
+                CBUpsample fcb{};
+                fcb.fullDims[0]          = impl_->levelW[0];
+                fcb.fullDims[1]          = impl_->levelH[0];
+                fcb.invFullDims[0]       = 1.0f / float(impl_->levelW[0]);
+                fcb.invFullDims[1]       = 1.0f / float(impl_->levelH[0]);
+                fcb.coarseDims[0]        = impl_->levelW[0];
+                fcb.coarseDims[1]        = impl_->levelH[0];
+                fcb.coarseToFullScale[0] = 1.0f;
+                fcb.coarseToFullScale[1] = 1.0f;
+                fcb.synthFwdFromBwd      = 1u;
+                impl_->UpdateCB(fcb);
+
+                impl_->DispatchCS(impl_->shaders.upsampleForward.Get(),
+                                  DivUp(impl_->levelW[0], 16u), DivUp(impl_->levelH[0], 16u),
+                                  {impl_->featColor[prevC0][0].srv.Get(),
+                                   impl_->featColor[curC0][0].srv.Get(),
+                                   impl_->outFlowBackward.srv.Get(),
+                                   impl_->frameMetaSrv.Get()},
+                                  {impl_->outFlowForwardFull.uav.Get()},
+                                  "Stage6_UpsampleForward_L0");
+            }
+        } else {
+            const float zeroF[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            impl_->ctx->ClearUnorderedAccessViewFloat(impl_->outFlowBackward.uav.Get(), zeroF);
+            if (impl_->cfg.outputFullResForward && impl_->outFlowForwardFull.uav) {
+                impl_->ctx->ClearUnorderedAccessViewFloat(impl_->outFlowForwardFull.uav.Get(), zeroF);
+            }
+        }
+    } else {
+        ID3D11ShaderResourceView* finestFlowSrv = impl_->flowPong[2].srv.Get();
+        ID3D11ShaderResourceView* finestAuxSrv  = impl_->auxL2.srv.Get();
+        uint32_t finestLevel = 2u;
+
+        if (impl_->hasPrev) {
+            switch (impl_->cfg.backend) {
+                case Backend::DisPP:
+                    impl_->RunDisSolver(curCen, prevCen, finestFlowSrv, finestAuxSrv, finestLevel);
+                    break;
+                case Backend::Cpm:
+                    impl_->RunCpmBackbone(false, curCen, prevCen, finestFlowSrv, finestAuxSrv, finestLevel);
+                    break;
+                case Backend::CpmLk:
+                    impl_->RunCpmBackbone(true, curCen, prevCen, finestFlowSrv, finestAuxSrv, finestLevel);
+                    break;
+                default:
+                    break;
+            }
         }
 
-        impl_->DispatchCS(impl_->shaders.upsamplePack.Get(),
-                          DivUp(impl_->levelW[0], 8u), DivUp(impl_->levelH[0], 8u),
-                          {impl_->featColor[curC0][0].srv.Get(),
-                           impl_->featColor[prevC0][0].srv.Get(),
-                           impl_->histL0[prevHist].srv.Get(),
-                           finestFlowSrv,
-                           finestAuxSrv,
-                           impl_->featColor[coarseColSlot][finestLevel].srv.Get(),
-                           impl_->frameMetaSrv.Get()},
-                          {impl_->outFlowBackward.uav.Get(),
-                           impl_->histL0[curHist].uav.Get()},
-                          "Stage6_UpsamplePack_L0");
+        // ------------------------------------------------------------------------
+        // Stage 6: Global Meta Reduce + Full-Res Self-Guided Convex Upsample & Pack
+        // ------------------------------------------------------------------------
+        {
+            const uint32_t coarseColSlot = impl_->CurColorSlot(finestLevel);
+            CBUpsample cb{};
+            cb.fullDims[0]          = impl_->levelW[0];
+            cb.fullDims[1]          = impl_->levelH[0];
+            cb.invFullDims[0]       = 1.0f / float(impl_->levelW[0]);
+            cb.invFullDims[1]       = 1.0f / float(impl_->levelH[0]);
+            cb.coarseDims[0]        = impl_->levelW[finestLevel];
+            cb.coarseDims[1]        = impl_->levelH[finestLevel];
+            cb.coarseToFullScale[0] = float(impl_->levelW[0]) / float(impl_->levelW[finestLevel]);
+            cb.coarseToFullScale[1] = float(impl_->levelH[0]) / float(impl_->levelH[finestLevel]);
+            cb.auxDims[0]           = impl_->levelW[finestLevel];
+            cb.auxDims[1]           = impl_->levelH[finestLevel];
+            cb.invAuxDims[0]        = 1.0f / float(impl_->levelW[finestLevel]);
+            cb.invAuxDims[1]        = 1.0f / float(impl_->levelH[finestLevel]);
+            cb.hasPrev2             = impl_->hasPrev2 ? 1u : 0u;
+            cb.hasUiHistory         = impl_->hasPrev ? 1u : 0u;
+            cb.zeroBias             = 0.0007f;
+            impl_->UpdateCB(cb);
 
-        if (impl_->cfg.outputFullResForward) {
-            const bool synthFromBwd = (impl_->cfg.backend == Backend::DisPP && impl_->cfg.preset == Preset::Fast);
-            const uint32_t fwdSrcLevel = synthFromBwd ? finestLevel : 2u;
-            ID3D11ShaderResourceView* fwdSrcSrv = synthFromBwd ? finestFlowSrv : impl_->flowFwdL2.srv.Get();
+            if (impl_->hasPrev) {
+                impl_->DispatchCS(impl_->shaders.globalMetaReduce.Get(),
+                                  1u, 1u,
+                                  {finestFlowSrv, finestAuxSrv},
+                                  {impl_->frameMetaUav.Get()},
+                                  "Stage6_GlobalMeta");
+            }
 
-            CBUpsample fcb = cb;
-            fcb.coarseDims[0]        = impl_->levelW[fwdSrcLevel];
-            fcb.coarseDims[1]        = impl_->levelH[fwdSrcLevel];
-            fcb.coarseToFullScale[0] = float(impl_->levelW[0]) / float(impl_->levelW[fwdSrcLevel]);
-            fcb.coarseToFullScale[1] = float(impl_->levelH[0]) / float(impl_->levelH[fwdSrcLevel]);
-            fcb.synthFwdFromBwd      = synthFromBwd ? 1u : 0u;
-            impl_->UpdateCB(fcb);
-
-            impl_->DispatchCS(impl_->shaders.upsampleForward.Get(),
-                              DivUp(impl_->levelW[0], 16u), DivUp(impl_->levelH[0], 16u),
-                              {impl_->featColor[prevC0][0].srv.Get(),
-                               impl_->featColor[curC0][0].srv.Get(),
-                               fwdSrcSrv,
+            impl_->DispatchCS(impl_->shaders.upsamplePack.Get(),
+                              DivUp(impl_->levelW[0], 8u), DivUp(impl_->levelH[0], 8u),
+                              {impl_->featColor[curC0][0].srv.Get(),
+                               impl_->featColor[prevC0][0].srv.Get(),
+                               impl_->histL0[prevHist].srv.Get(),
+                               finestFlowSrv,
+                               finestAuxSrv,
+                               impl_->featColor[coarseColSlot][finestLevel].srv.Get(),
                                impl_->frameMetaSrv.Get()},
-                              {impl_->outFlowForwardFull.uav.Get()},
-                              "Stage6_UpsampleForward_L0");
+                              {impl_->outFlowBackward.uav.Get(),
+                               impl_->histL0[curHist].uav.Get()},
+                              "Stage6_UpsamplePack_L0");
+
+            if (impl_->cfg.outputFullResForward) {
+                const bool synthFromBwd = (impl_->cfg.backend == Backend::DisPP && impl_->cfg.preset == Preset::Fast);
+                const uint32_t fwdSrcLevel = synthFromBwd ? finestLevel : 2u;
+                ID3D11ShaderResourceView* fwdSrcSrv = synthFromBwd ? finestFlowSrv : impl_->flowFwdL2.srv.Get();
+
+                CBUpsample fcb = cb;
+                fcb.coarseDims[0]        = impl_->levelW[fwdSrcLevel];
+                fcb.coarseDims[1]        = impl_->levelH[fwdSrcLevel];
+                fcb.coarseToFullScale[0] = float(impl_->levelW[0]) / float(impl_->levelW[fwdSrcLevel]);
+                fcb.coarseToFullScale[1] = float(impl_->levelH[0]) / float(impl_->levelH[fwdSrcLevel]);
+                fcb.synthFwdFromBwd      = synthFromBwd ? 1u : 0u;
+                impl_->UpdateCB(fcb);
+
+                impl_->DispatchCS(impl_->shaders.upsampleForward.Get(),
+                                  DivUp(impl_->levelW[0], 16u), DivUp(impl_->levelH[0], 16u),
+                                  {impl_->featColor[prevC0][0].srv.Get(),
+                                   impl_->featColor[curC0][0].srv.Get(),
+                                   fwdSrcSrv,
+                                   impl_->frameMetaSrv.Get()},
+                                  {impl_->outFlowForwardFull.uav.Get()},
+                                  "Stage6_UpsampleForward_L0");
+            }
         }
     }
 

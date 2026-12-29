@@ -14,6 +14,7 @@ static_assert(LAMINAR_VERSION_PATCH == laminar::kVersionPatch);
 static_assert(static_cast<uint32_t>(LAMINAR_BACKEND_DIS_PP) == static_cast<uint32_t>(laminar::Backend::DisPP));
 static_assert(static_cast<uint32_t>(LAMINAR_BACKEND_CPM) == static_cast<uint32_t>(laminar::Backend::Cpm));
 static_assert(static_cast<uint32_t>(LAMINAR_BACKEND_CPM_LK) == static_cast<uint32_t>(laminar::Backend::CpmLk));
+static_assert(static_cast<uint32_t>(LAMINAR_BACKEND_KALMAN_DIS) == static_cast<uint32_t>(laminar::Backend::KalmanDis));
 
 static_assert(static_cast<uint32_t>(LAMINAR_PRESET_FAST) == static_cast<uint32_t>(laminar::Preset::Fast));
 static_assert(static_cast<uint32_t>(LAMINAR_PRESET_BALANCED) == static_cast<uint32_t>(laminar::Preset::Balanced));
@@ -40,7 +41,7 @@ struct laminar_engine {
 namespace {
 
 bool IsValidBackend(uint32_t v) {
-    return v <= static_cast<uint32_t>(LAMINAR_BACKEND_CPM_LK);
+    return v <= static_cast<uint32_t>(LAMINAR_BACKEND_KALMAN_DIS);
 }
 
 bool IsValidPreset(uint32_t v) {

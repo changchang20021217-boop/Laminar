@@ -20,9 +20,10 @@ inline constexpr const char* kVersionString = LAMINAR_VERSION_STRING;
 
 // Solver backend variant.
 enum class Backend : uint32_t {
-    DisPP = 0, // Variant A: Coarse Census + Hierarchical Inverse-Compositional Gauss-Newton (DIS++)
-    Cpm   = 1, // Variant B: Split-Window Ternary Census PatchMatch/JFA + 2D Parabolic Sub-pixel
-    CpmLk = 2, // Variant A+B Fusion: CPM backbone + Inverse-Compositional LK + Noise-Floor Lock
+    DisPP     = 0, // Variant A: Coarse Census + Hierarchical Inverse-Compositional Gauss-Newton (DIS++)
+    Cpm       = 1, // Variant B: Split-Window Ternary Census PatchMatch/JFA + 2D Parabolic Sub-pixel
+    CpmLk     = 2, // Variant A+B Fusion: CPM backbone + Inverse-Compositional LK + Noise-Floor Lock
+    KalmanDis = 3, // Variant C: GPU-Optimized Fused Kalman-DIS++ + Winner-Takes-All
 };
 
 // Quality / latency preset controlling active finest iteration level and iteration counts.
@@ -118,9 +119,10 @@ struct FrameTiming {
 // String conversion helpers.
 inline const char* BackendToString(Backend b) {
     switch (b) {
-        case Backend::DisPP: return "dis_pp";
-        case Backend::Cpm:   return "cpm";
-        case Backend::CpmLk: return "cpm_lk";
+        case Backend::DisPP:     return "dis_pp";
+        case Backend::Cpm:       return "cpm";
+        case Backend::CpmLk:     return "cpm_lk";
+        case Backend::KalmanDis: return "kalman_dis";
     }
     return "unknown";
 }
